@@ -16,4 +16,6 @@ pydicom
 sentence-transformers
 google-generativeai
 python-dotenv
-
+timm
+pypdf
+python-docx

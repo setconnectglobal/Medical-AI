@@ -82,6 +82,12 @@ try:
 except ImportError:
     BOTO3_AVAILABLE = False
 
+try:
+    import timm
+    HAS_TIMM = True
+except ImportError:
+    HAS_TIMM = False
+
 
 # ==============================================================================
 # 1. OPTIONAL DEPENDENCY LOADERS & CONFIGURATION
@@ -328,14 +334,20 @@ class MedicalAIHub:
         self.generalist_loaded = False
         if os.path.exists(paths['generalist']):
             try:
-                self.gen.load_state_dict(torch.load(paths['generalist'], map_location=self.device, weights_only=True))
-                self.gen.to(self.device).eval()
+                try:
+                    state_dict = torch.load(paths['generalist'], map_location=self.device, weights_only=True)
+                except Exception:
+                    state_dict = torch.load(paths['generalist'], map_location=self.device, weights_only=False)
+                self.gen.load_state_dict(state_dict)
                 self.generalist_loaded = True
                 print("✓ Generalist weights loaded successfully.")
             except Exception as e:
                 print(f"⚠️ Error loading generalist weights: {e}. Running initialized model.")
         else:
             print(f"⚠️ Generalist weights not found at '{paths['generalist']}'. Running initialized model.")
+
+        # Always move generalist backbone to target device (CPU/CUDA) even if weights are missing
+        self.gen.to(self.device).eval()
 
         self.transform = transforms.Compose([
             transforms.Resize((224, 224)),
@@ -389,7 +401,11 @@ class MedicalAIHub:
             
         if os.path.exists(weight_path):
             try:
-                spec_arch.load_state_dict(torch.load(weight_path, map_location=self.device, weights_only=True))
+                try:
+                    spec_state = torch.load(weight_path, map_location=self.device, weights_only=True)
+                except Exception:
+                    spec_state = torch.load(weight_path, map_location=self.device, weights_only=False)
+                spec_arch.load_state_dict(spec_state)
                 print(f"✓ Loaded specialist weights for category: {category}")
             except Exception as e:
                 print(f"⚠️ Error loading specialist weights: {e}. Running initialized model.")
@@ -403,22 +419,200 @@ class MedicalAIHub:
         label = spec_classes[idx.item()] if spec_classes else f"Class {idx.item()}"
         return label, float(conf)
 
-    def diagnose_array(self, img_np):
+    def get_embedding_and_prediction(self, img_np):
+        """
+        Runs a single forward pass capturing both the 2048-D ResNet-50 avgpool embedding
+        and the hierarchical Level 1 / Level 2 predictions.
+        """
         img_tensor = self._tensor_from_np(img_np)
-        with torch.no_grad():
-            gen_probs = torch.nn.functional.softmax(self.gen(img_tensor), dim=1)
-            gen_conf, gen_idx = torch.max(gen_probs, 1)
-            category = self.gen_classes[gen_idx.item()]
+        captured = {}
 
-        print(f"  [Generalist Hub] Classified Category: {category} (Conf: {gen_conf.item()*100:.2f}%)")
-        
-        if gen_conf.item() < 0.90 and self.generalist_loaded:
-            return f"Low Confidence: {category}", float(gen_conf)
-        spec_label, spec_conf = self._run_specialist(img_tensor, category)
-        if spec_label is not None:
-            return spec_label, spec_conf
-            
-        return category, float(gen_conf)
+        def _capture_hook(_module, _inp, out):
+            # Must return None so PyTorch keeps `out` on its original device (CUDA/CPU)
+            captured["emb"] = torch.flatten(out, 1).detach().cpu()
+
+        hook = self.gen.avgpool.register_forward_hook(_capture_hook)
+        try:
+            with torch.no_grad():
+                gen_probs = torch.nn.functional.softmax(self.gen(img_tensor), dim=1)
+                gen_conf, gen_idx = torch.max(gen_probs, 1)
+                category = self.gen_classes[gen_idx.item()]
+        finally:
+            hook.remove()
+
+        gen_conf_val = float(gen_conf.item())
+        if gen_conf_val < 0.90 and self.generalist_loaded:
+            final_label, final_conf = f"Low Confidence: {category}", gen_conf_val
+        else:
+            spec_label, spec_conf = self._run_specialist(img_tensor, category)
+            if spec_label is not None:
+                final_label, final_conf = spec_label, spec_conf
+            else:
+                final_label, final_conf = category, gen_conf_val
+
+        return {
+            "embedding": captured["emb"],
+            "lvl1": category,
+            "lvl1_conf": gen_conf_val,
+            "lvl2": final_label,
+            "lvl2_conf": float(final_conf),
+        }
+
+    def diagnose_array(self, img_np):
+        result = self.get_embedding_and_prediction(img_np)
+        print(f"  [Generalist Hub] Classified Category: {result['lvl1']} (Conf: {result['lvl1_conf']*100:.2f}%)")
+        return result["lvl2"], result["lvl2_conf"]
+
+    # ------------------------------------------------------------------
+    # Multi-Modal Extensions: Chest X-Ray & Kidney CT (MaxViT-Tiny)
+    # ------------------------------------------------------------------
+    _MODALITY_SPECS = {
+        "xray": {
+            "display_name": "Chest X-Ray",
+            "level1_label": "Chest X-Ray",
+            "clip_limit": 2.0,
+            "mapping_key": "xray_mapping",
+            "default_classes": ["Normal", "COVID-19", "Viral Pneumonia", "Lung Opacity"],
+        },
+        "ct": {
+            "display_name": "Kidney CT Scan",
+            "level1_label": "Kidney CT Scan",
+            "clip_limit": 1.5,
+            "mapping_key": "ct_mapping",
+            "default_classes": ["Normal", "Cyst", "Tumor", "Stone"],
+        },
+    }
+
+    def preprocess_xray_or_ct(self, img_np, target_size=(224, 224), clip_limit=2.0):
+        """
+        Applies clinical CLAHE contrast enhancement + aspect-ratio preserving
+        black letterbox padding (224x224) matching Chest_XRay & CTScan training pipelines.
+        """
+        if img_np.ndim == 3:
+            gray = cv2.cvtColor(img_np.astype("uint8"), cv2.COLOR_RGB2GRAY)
+        else:
+            gray = img_np.astype("uint8")
+
+        clahe = cv2.createCLAHE(clipLimit=clip_limit, tileGridSize=(8, 8))
+        enhanced = clahe.apply(gray)
+
+        h, w = enhanced.shape
+        th, tw = target_size
+        scale = min(th / h, tw / w)
+        nh, nw = int(round(h * scale)), int(round(w * scale))
+        resized = cv2.resize(enhanced, (nw, nh), interpolation=cv2.INTER_AREA)
+
+        pad_top = (th - nh) // 2
+        pad_bottom = th - nh - pad_top
+        pad_left = (tw - nw) // 2
+        pad_right = tw - nw - pad_left
+
+        padded = cv2.copyMakeBorder(
+            resized, pad_top, pad_bottom, pad_left, pad_right,
+            borderType=cv2.BORDER_CONSTANT, value=0
+        )
+        return cv2.cvtColor(padded, cv2.COLOR_GRAY2RGB)
+
+    def _load_maxvit_modality(self, modality_key):
+        """Lazy-loads and caches MaxViT-Tiny weights for 'xray' or 'ct'."""
+        if not hasattr(self, "_modality_cache"):
+            self._modality_cache = {}
+        if modality_key in self._modality_cache:
+            return self._modality_cache[modality_key]
+
+        spec = self._MODALITY_SPECS[modality_key]
+        classes = list(spec["default_classes"])
+        weight_path = self.paths.get(modality_key, "")
+        mapping_path = self.paths.get(spec["mapping_key"], "")
+
+        if mapping_path and os.path.exists(mapping_path):
+            try:
+                with open(mapping_path, "r") as f:
+                    c2i = json.load(f)
+                classes = [k for k, _ in sorted(c2i.items(), key=lambda kv: kv[1])]
+            except Exception:
+                pass
+
+        if not HAS_TIMM:
+            info = {"model": None, "classes": classes, "loaded": False, "error": "timm package not installed (pip install timm)"}
+            self._modality_cache[modality_key] = info
+            return info
+
+        if not weight_path or not os.path.exists(weight_path):
+            info = {"model": None, "classes": classes, "loaded": False, "error": f"Weight file not found at '{weight_path}'"}
+            self._modality_cache[modality_key] = info
+            return info
+
+        try:
+            try:
+                ckpt = torch.load(weight_path, map_location=self.device, weights_only=True)
+            except Exception:
+                ckpt = torch.load(weight_path, map_location=self.device, weights_only=False)
+
+            state_dict = ckpt
+            if isinstance(ckpt, dict):
+                if "class_to_idx" in ckpt and isinstance(ckpt["class_to_idx"], dict):
+                    classes = [k for k, _ in sorted(ckpt["class_to_idx"].items(), key=lambda kv: kv[1])]
+                elif "classes" in ckpt and isinstance(ckpt["classes"], (list, tuple)):
+                    classes = list(ckpt["classes"])
+                if "model_state_dict" in ckpt:
+                    state_dict = ckpt["model_state_dict"]
+                elif "state_dict" in ckpt:
+                    state_dict = ckpt["state_dict"]
+
+            cleaned_sd = {k.replace("module.", "", 1): v for k, v in state_dict.items()}
+            num_cls = len(classes)
+
+            model = timm.create_model("maxvit_tiny_tf_224", pretrained=False, num_classes=num_cls)
+            in_features = model.head.fc.in_features
+            if "head.fc.1.weight" in cleaned_sd:
+                model.head.fc = nn.Sequential(nn.Dropout(p=0.3), nn.Linear(in_features, num_cls))
+            else:
+                model.head.fc = nn.Linear(in_features, num_cls)
+
+            model.load_state_dict(cleaned_sd, strict=True)
+            model.to(self.device).eval()
+            print(f"✓ Loaded {spec['display_name']} MaxViT-Tiny weights from '{weight_path}' ({classes})")
+            info = {"model": model, "classes": classes, "loaded": True, "error": None}
+        except Exception as e:
+            print(f"⚠️ Error loading {spec['display_name']} weights: {e}")
+            info = {"model": None, "classes": classes, "loaded": False, "error": str(e)}
+
+        self._modality_cache[modality_key] = info
+        return info
+
+    def predict_xray_or_ct(self, img_np, modality_key):
+        """
+        Preprocesses and runs MaxViT-Tiny classification for Chest X-Ray or Kidney CT.
+        Returns (processed_rgb, level1_label, predicted_class, confidence, logs_str, loaded_flag).
+        """
+        spec = self._MODALITY_SPECS[modality_key]
+        processed_rgb = self.preprocess_xray_or_ct(img_np, target_size=(224, 224), clip_limit=spec["clip_limit"])
+        model_info = self._load_maxvit_modality(modality_key)
+
+        logs = [
+            f"🔬 [Modality Routing] Active Pipeline: {spec['display_name']}",
+            f"⚙️ [Preprocessing] Grayscale -> CLAHE (clipLimit={spec['clip_limit']}, grid=8x8) -> 224x224 Letterbox Padding",
+        ]
+
+        if not model_info["loaded"] or model_info["model"] is None:
+            logs.append(f"⚠️ [Model Status] {model_info['error']}")
+            return processed_rgb, spec["level1_label"], f"Weights Missing ({spec['display_name']})", 0.0, "\n".join(logs), False
+
+        img_tensor = self._tensor_from_np(processed_rgb)
+        with torch.no_grad():
+            logits = model_info["model"](img_tensor)
+            probs = torch.softmax(logits, dim=1)[0]
+            conf, idx = torch.max(probs, dim=0)
+
+        classes = model_info["classes"]
+        pred_label = classes[idx.item()]
+        conf_val = float(conf.item())
+        probs_str = " | ".join([f"{c}: {float(probs[i])*100:.1f}%" for i, c in enumerate(classes)])
+        logs.append(f"🧠 [MaxViT-Tiny Inference] Class Probabilities: {probs_str}")
+        logs.append(f"🎯 [Final Prediction] {pred_label} ({conf_val*100:.2f}%)")
+
+        return processed_rgb, spec["level1_label"], pred_label, conf_val, "\n".join(logs), True
 
 
 # ==============================================================================
@@ -656,37 +850,32 @@ def load_medical_image(file_path):
     Loads a standard image or a DICOM file.
     Returns a normalized 3-channel RGB numpy array.
     """
-    if file_path.lower().endswith('.dcm'):
+    if file_path.lower().endswith(('.dcm', '.dicom')):
         if not PYDICOM_AVAILABLE:
-            print("[WARNING] DICOM: pydicom is not available. Cannot parse DICOM.")
-            return np.random.randint(0, 256, (224, 224, 3), dtype=np.uint8)
-        try:
-            ds = pydicom.dcmread(file_path)
-            pixel_array = ds.pixel_array
-            if hasattr(ds, 'RescaleSlope') and hasattr(ds, 'RescaleIntercept'):
-                pixel_array = pixel_array * ds.RescaleSlope + ds.RescaleIntercept
-            p_min = pixel_array.min()
-            p_max = pixel_array.max()
-            if p_max > p_min:
-                normalized = ((pixel_array - p_min) / (p_max - p_min) * 255.0).astype(np.uint8)
-            else:
-                normalized = np.zeros_like(pixel_array, dtype=np.uint8)
-            if len(normalized.shape) == 2:
-                normalized = np.stack([normalized] * 3, axis=-1)
-            elif len(normalized.shape) == 3 and normalized.shape[2] == 1:
-                normalized = np.concatenate([normalized] * 3, axis=-1)
-            print(f"[OK] DICOM Loaded: {file_path}")
-            return normalized
-        except Exception as e:
-            print(f"[WARNING] DICOM Loading failed: {e}. Falling back to random array.")
-            return np.random.randint(0, 256, (224, 224, 3), dtype=np.uint8)
+            raise RuntimeError("pydicom is not installed. Run: pip install pydicom")
+        ds = pydicom.dcmread(file_path)
+        pixel_array = ds.pixel_array.astype(np.float32)
+        if hasattr(ds, 'RescaleSlope') and hasattr(ds, 'RescaleIntercept'):
+            pixel_array = pixel_array * float(ds.RescaleSlope) + float(ds.RescaleIntercept)
+        p_min = float(pixel_array.min())
+        p_max = float(pixel_array.max())
+        if p_max > p_min:
+            normalized = ((pixel_array - p_min) / (p_max - p_min) * 255.0).astype(np.uint8)
+        else:
+            normalized = np.zeros_like(pixel_array, dtype=np.uint8)
+        if len(normalized.shape) == 2:
+            normalized = np.stack([normalized] * 3, axis=-1)
+        elif len(normalized.shape) == 3 and normalized.shape[2] == 1:
+            normalized = np.concatenate([normalized] * 3, axis=-1)
+        print(f"[OK] DICOM Loaded: {file_path}")
+        return normalized
     else:
         img = cv2.imread(file_path)
         if img is not None:
             return cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
-        else:
-            print(f"[WARNING] Image loading failed: {file_path}. Falling back to random array.")
-            return np.random.randint(0, 256, (224, 224, 3), dtype=np.uint8)
+        # Fallback to PIL for Unicode paths or non-BGR image encodings
+        pil_img = Image.open(file_path).convert("RGB")
+        return np.array(pil_img)
 
 def get_mongodb_connection():
     # If the user has a MONGO_URI env var set, use it. Otherwise, use the Atlas cluster connection string.
@@ -727,6 +916,10 @@ def log_agent_draft(db, status="Incomplete", step_logs=None, confidence=None, di
     p_name = patient_name if patient_name else "Unknown"
     p_id = patient_id if patient_id else "Unknown"
     diag = diagnosis if diagnosis else "Unknown"
+    p_id_hash = None
+    if p_id != "Unknown" and str(p_id).strip():
+        import hashlib as _hashlib
+        p_id_hash = _hashlib.sha256(str(p_id).strip().lower().encode("utf-8")).hexdigest()[:24]
 
     # Store encrypted patient details in database
     draft_doc = {
@@ -734,6 +927,7 @@ def log_agent_draft(db, status="Incomplete", step_logs=None, confidence=None, di
         "execution_status": status,
         "patient_name": encrypt_data(p_name),
         "patient_id": encrypt_data(p_id),
+        "patient_id_hash": p_id_hash,
         "s3_url": encrypt_data(s3_url) if s3_url else None,
         "agent_steps": clean_steps,
         "diagnostic_context": {
@@ -806,6 +1000,105 @@ def submit_doctor_feedback(doc_id_str, feedback_text):
         print(f"[WARNING] Failed to update local feedback file: {e}")
             
     return "❌ Failed to submit feedback: Document not found online or in offline queue."
+
+
+def _decode_scan_bytes(raw_bytes, hint_name=""):
+    """Decodes raw bytes from S3 (PNG/JPG or DICOM) into an RGB uint8 numpy array."""
+    if not raw_bytes:
+        return None
+    if str(hint_name).lower().endswith(".dcm") and PYDICOM_AVAILABLE:
+        try:
+            ds = pydicom.dcmread(io.BytesIO(raw_bytes))
+            pixel_array = ds.pixel_array.astype(np.float32)
+            if hasattr(ds, "RescaleSlope") and hasattr(ds, "RescaleIntercept"):
+                pixel_array = pixel_array * float(ds.RescaleSlope) + float(ds.RescaleIntercept)
+            p_min, p_max = float(pixel_array.min()), float(pixel_array.max())
+            if p_max > p_min:
+                norm = ((pixel_array - p_min) / (p_max - p_min) * 255.0).astype(np.uint8)
+            else:
+                norm = np.zeros_like(pixel_array, dtype=np.uint8)
+            if norm.ndim == 2:
+                return np.stack([norm] * 3, axis=-1)
+            if norm.ndim == 3 and norm.shape[2] == 1:
+                return np.concatenate([norm] * 3, axis=-1)
+            return norm
+        except Exception:
+            return None
+
+    arr = np.frombuffer(raw_bytes, dtype=np.uint8)
+    img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+    if img is None:
+        return None
+    return cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+
+
+def fetch_patient_db_history(db_client, patient_id, max_scans=4):
+    """
+    Retrieves previous historical scans and metadata for a given patient_id from MongoDB + S3.
+    Returns a chronological list (oldest first) of dicts with source, timestamp, prior diagnosis, and RGB array.
+    """
+    if db_client is None or not patient_id or not str(patient_id).strip():
+        return []
+    clean_pid = str(patient_id).strip()
+    if clean_pid.lower() in ("unknown", "n/a", "none"):
+        return []
+
+    import hashlib as _hashlib
+    import urllib.request as _urllib_req
+
+    pid_hash = _hashlib.sha256(clean_pid.lower().encode("utf-8")).hexdigest()[:24]
+    logs_collection = db_client["agent_result_logs"]
+
+    try:
+        matched_docs = list(
+            logs_collection.find({"patient_id_hash": pid_hash}).sort("timestamp", -1).limit(max_scans)
+        )
+        # Backward compatibility for legacy records without patient_id_hash
+        if not matched_docs:
+            recent = logs_collection.find({"s3_url": {"$ne": None}}).sort("timestamp", -1).limit(40)
+            for doc in recent:
+                if decrypt_data(doc.get("patient_id", "")).strip().lower() == clean_pid.lower():
+                    matched_docs.append(doc)
+                    if len(matched_docs) >= max_scans:
+                        break
+    except Exception as e:
+        print(f"⚠️ MongoDB historical lookup skipped: {e}")
+        return []
+
+    if not matched_docs:
+        return []
+
+    history_items = []
+    # Reverse to chronological order (oldest -> most recent)
+    for doc in reversed(matched_docs):
+        s3_url = decrypt_data(doc.get("s3_url")) if doc.get("s3_url") else None
+        diag_ctx = doc.get("diagnostic_context", {}) or {}
+        prev_diag = decrypt_data(diag_ctx.get("disease", "Unknown"))
+        prev_conf = float(diag_ctx.get("confidence", 0.0) or 0.0)
+        ts = doc.get("timestamp")
+        ts_str = ts.strftime("%Y-%m-%d %H:%M") if hasattr(ts, "strftime") else str(ts or "Prior DB")
+
+        img_arr = None
+        if s3_url and str(s3_url).startswith("http"):
+            try:
+                req = _urllib_req.Request(s3_url, headers={"User-Agent": "NeuroScan-MedicalAI/1.0"})
+                with _urllib_req.urlopen(req, timeout=4) as resp:
+                    raw_bytes = resp.read()
+                hint = str(s3_url).split("?")[0]
+                img_arr = _decode_scan_bytes(raw_bytes, hint_name=hint)
+            except Exception:
+                img_arr = None
+
+        history_items.append({
+            "label": f"DB ({ts_str})",
+            "source": "MongoDB/S3",
+            "timestamp": ts.timestamp() if hasattr(ts, "timestamp") else 0.0,
+            "img": img_arr,
+            "db_diag": prev_diag,
+            "db_conf": prev_conf,
+        })
+
+    return history_items
 
 def bg_save_task(filepath, actions, confidence, label, patient_name, patient_id, doc_id):
     """
@@ -1168,7 +1461,65 @@ class MedicalRAGPipeline:
 
         return sanitized
 
-    def run_query(self, clinical_query, patient_name=None, patient_id=None, level1_category=None, level2_diagnosis=None, confidence=None, is_low_confidence=False, level2_executed=True, patient_symptoms=None, prior_history_text=None):
+    def _build_modality_template(self, modality_type, p_name, p_id, current_date_str, accession_str, clean_query, comp_text, lvl1_str, lvl2_str, conf_percent, textbook_snippet=None):
+        """Returns modality-specific report header, metadata, technique, findings, and recommendations."""
+        m_low = str(modality_type or "Brain MRI").lower()
+        if "x-ray" in m_low or "xray" in m_low:
+            title = "## **RADIOLOGY REPORT: CHEST X-RAY**"
+            meta_mod = "MODALITY: Digital Radiography (DX/CR)   STUDY: Chest X-Ray (PA/AP View)"
+            technique = "Digital chest radiograph preprocessed with CLAHE (clipLimit=2.0) and aspect-ratio preserving 224x224 normalization; analyzed via MaxViT-Tiny multi-axis vision transformer."
+            finding_text = textbook_snippet or f"Pulmonary parenchyma and cardiomediastinal evaluation demonstrates findings compatible with {lvl2_str}."
+            findings = (
+                f"- **LUNGS & AIRWAYS:** {finding_text}\n"
+                f"- **PLEURAL SPACES:** Evaluate for subtle pleural effusion or pneumothorax; no gross tension shift.\n"
+                f"- **CARDIOMEDIASTINAL SILHOUETTE:** Heart size and mediastinal contours within acceptable limits for projection.\n"
+                f"- **OSSEOUS STRUCTURES:** Visualized thoracic cage and clavicles grossly intact."
+            )
+            recs = (
+                "1. Correlate radiographic findings with oxygen saturation (SpO2), fever curve, and respiratory viral PCR/lab panel.\n"
+                "2. If neurological red flags (confusion, seizures, focal deficits, ataxia) are present, proceed immediately to **Brain MRI** on this platform to evaluate CNS involvement.\n"
+                "3. Repeat Chest X-Ray or consider Chest CT if clinical symptoms worsen."
+            )
+            return title, meta_mod, technique, findings, recs
+
+        if "kidney" in m_low or "ct" in m_low:
+            title = "## **RADIOLOGY REPORT: KIDNEY CT SCAN**"
+            meta_mod = "MODALITY: Multi-Detector CT (MDCT)       STUDY: CT Kidneys / Renal Protocol"
+            technique = "Renal CT slice preprocessed with soft-tissue CLAHE (clipLimit=1.5) and aspect-ratio preserving 224x224 normalization; analyzed via MaxViT-Tiny vision transformer."
+            finding_text = textbook_snippet or f"Renal parenchymal attenuation and morphological evaluation demonstrates findings compatible with {lvl2_str}."
+            findings = (
+                f"- **RENAL PARENCHYMA:** {finding_text}\n"
+                f"- **FOCAL LESIONS / CALCIFICATIONS:** Evaluated for hyperdense calculi, hypodense simple/complex cysts, or soft-tissue renal masses.\n"
+                f"- **COLLECTING SYSTEM & PERIRENAL FAT:** No gross hydronephrosis or significant perinephric stranding reported.\n"
+                f"- **ADJACENT STRUCTURES:** Visualized abdominal wall and osseous spine within expected limits."
+            )
+            recs = (
+                "1. Correlate CT findings with serum creatinine / eGFR, urinalysis, and clinical flank/systemic presentation.\n"
+                "2. For indeterminate renal masses or cysts in neurocutaneous syndromes (e.g., Tuberous Sclerosis Complex), correlate with Brain MRI and pulmonary screening.\n"
+                "3. Urology or nephrology follow-up imaging as clinically indicated."
+            )
+            return title, meta_mod, technique, findings, recs
+
+        # Default Brain / Liver MRI template (preserved verbatim)
+        title = "## **RADIOLOGY REPORT: BRAIN MRI**"
+        meta_mod = "MODALITY: 3.0T MRI (Siemens Healthineers) STUDY: MRI Brain W & W/O Contrast"
+        technique = "Multiplanar multisequence MRI of the brain before and after administration of Gadolinium contrast (0.1 mmol/kg). Sequences: Axial T1, T2, FLAIR, DWI/ADC, SWI, Post-T1 3D. Signal contrast prefiltered via automated Reinforcement Learning agent."
+        finding_text = textbook_snippet or f"Multiplanar signal intensity evaluation demonstrates structural findings compatible with {lvl2_str}."
+        findings = (
+            f"- **BRAIN PARENCHYMA:** {finding_text}\n"
+            f"- **MASS EFFECT / HERNIATION:** No midline shift in mm, no ventricle effacement or structural herniation.\n"
+            f"- **DIFFUSION & VASCULAR:** No evidence of acute restricted diffusion on DWI/ADC mapping or major vascular territory ischemia.\n"
+            f"- **VENTRICLES & CISTERNS:** Ventricles and basal cisterns intact within normal limits for age.\n"
+            f"- **EXTRA-AXIAL SPACES & BONE:** Calvarium, skull base, and paranasal sinuses within normal limits."
+        )
+        recs = (
+            "1. Urgent clinical correlation with physical examination, continuous video-EEG monitoring, and laboratory findings.\n"
+            "2. Follow-up multi-sequence Brain MRI in 3 to 6 months to evaluate structural trajectory.\n"
+            "3. Specialist consultation and multidisciplinary management as indicated."
+        )
+        return title, meta_mod, technique, findings, recs
+
+    def run_query(self, clinical_query, patient_name=None, patient_id=None, level1_category=None, level2_diagnosis=None, confidence=None, is_low_confidence=False, level2_executed=True, patient_symptoms=None, prior_history_text=None, longitudinal_summary_text=None, comparison_images=None, modality_type="Brain MRI"):
         # =========================================================================
         # TWO-STEP CLASSIFICATION GATE VALIDATION (HIGH CONFIDENCE ONLY)
         # =========================================================================
@@ -1176,18 +1527,19 @@ class MedicalRAGPipeline:
         if confidence is not None:
             conf_val = confidence if confidence <= 1.0 else confidence / 100.0
 
+        min_conf_threshold = 0.70 if ("x-ray" in str(modality_type).lower() or "ct" in str(modality_type).lower()) else 0.90
         gate_failed = False
         if is_low_confidence or not level2_executed:
             gate_failed = True
-        elif conf_val is not None and conf_val < 0.90:
+        elif conf_val is not None and conf_val < min_conf_threshold:
             gate_failed = True
-        elif level2_diagnosis is not None and ("low confidence" in str(level2_diagnosis).lower() or "bypassed" in str(level2_diagnosis).lower()):
+        elif level2_diagnosis is not None and ("low confidence" in str(level2_diagnosis).lower() or "bypassed" in str(level2_diagnosis).lower() or "weights missing" in str(level2_diagnosis).lower()):
             gate_failed = True
         elif "low confidence" in clinical_query.lower() or "bypassed" in clinical_query.lower():
             gate_failed = True
 
         if gate_failed:
-            return "<div style='padding: 16px; background-color: #FEF2F2; border: 1px solid #FCA5A5; border-radius: 8px; color: #991B1B; font-weight: 600;'>⚠️ Automated report deferred: Low confidence classification flag<br/><span style='font-size: 13px; font-weight: normal; color: #7F1D1D;'>Automated clinical radiology report generation is suppressed because classification confidence is below the required 90% threshold or Level 2 specialist verification was aborted. Case flagged for manual radiologist review.</span></div>"
+            return f"<div style='padding: 16px; background-color: #FEF2F2; border: 1px solid #FCA5A5; border-radius: 8px; color: #991B1B; font-weight: 600;'>⚠️ Automated report deferred: Low confidence or missing weights flag<br/><span style='font-size: 13px; font-weight: normal; color: #7F1D1D;'>Automated clinical radiology report generation is suppressed because classification confidence is below the required {int(min_conf_threshold*100)}% threshold or model weights were unavailable. Case flagged for manual radiologist review.</span></div>"
 
         # Resolve patient details for radiologist display (NO de-identification in displayed report)
         p_name = patient_name if (patient_name and str(patient_name).strip()) else "[DEMO PATIENT]"
@@ -1195,7 +1547,7 @@ class MedicalRAGPipeline:
         current_date_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
         acc_hash = abs(hash(p_id)) % 90000 + 10000
         accession_str = f"ACC-{acc_hash}"
-        lvl1_str = level1_category if level1_category else "Brain MRI"
+        lvl1_str = level1_category if level1_category else modality_type
         lvl2_str = level2_diagnosis if level2_diagnosis else "Clinical Pathology"
         conf_percent = f"{conf_val*100:.1f}%" if conf_val is not None else "High Confidence"
 
@@ -1205,11 +1557,14 @@ class MedicalRAGPipeline:
         if patient_symptoms and str(patient_symptoms).strip():
             clean_query = str(patient_symptoms).strip()
         elif not clean_query:
-            clean_query = f"Evaluation of patient presentation and clinical symptoms for suspected brain pathology ({lvl2_str})."
+            clean_query = f"Evaluation of patient presentation and clinical symptoms for suspected pathology ({lvl2_str})."
 
-        comp_text = "None available for direct comparison."
+        comp_sections = []
+        if longitudinal_summary_text and str(longitudinal_summary_text).strip():
+            comp_sections.append(f"Longitudinal / Cross-Modal Quantitative & AI Analysis:\n{longitudinal_summary_text.strip()}")
         if prior_history_text and str(prior_history_text).strip():
-            comp_text = f"Prior patient history & reports uploaded for correlation:\n{prior_history_text.strip()}"
+            comp_sections.append(f"Prior patient history & reports uploaded for correlation:\n{prior_history_text.strip()}")
+        comp_text = "\n\n".join(comp_sections) if comp_sections else "None available for direct comparison."
 
         # Parallel RAG Retrieval using ThreadPoolExecutor
         with ThreadPoolExecutor(max_workers=2) as executor:
@@ -1220,7 +1575,12 @@ class MedicalRAGPipeline:
 
         context_textbook = "\n".join([f"- {doc['text']}" for doc in textbook_results])
         context_history = "\n".join([f"- [Case {doc['metadata'].get('patient_id', 'N/A')}]: {doc['text']}" for doc in historical_results])
-        context_prior = f"\nCONTEXT 3: UPLOADED PATIENT PREVIOUS MEDICAL HISTORY & REPORTS:\n{prior_history_text}\n" if (prior_history_text and str(prior_history_text).strip()) else ""
+        context_prior = f"\nCONTEXT 3: UPLOADED PATIENT PREVIOUS MEDICAL HISTORY, CROSS-MODAL SCANS & REPORTS:\n{prior_history_text}\n" if (prior_history_text and str(prior_history_text).strip()) else ""
+
+        r_title, r_meta_mod, r_tech, r_findings, r_recs = self._build_modality_template(
+            modality_type, p_name, p_id, current_date_str, accession_str,
+            clean_query, comp_text, lvl1_str, lvl2_str, conf_percent
+        )
 
         prompt = f"""
 Synthesize a complete formal clinical radiology consultation report based on the medical imaging case below.
@@ -1233,6 +1593,7 @@ Patient Details:
 - MRN / ID: {p_id}
 - Exam Date: {current_date_str}
 - Accession: {accession_str}
+- Study Modality: {modality_type}
 - Level 1 Category: {lvl1_str}
 - Level 2 Diagnosis: {lvl2_str} ({conf_percent})
 - Clinical Indication / Symptoms: "{clean_query}"
@@ -1246,14 +1607,14 @@ CONTEXT 2: HISTORICAL AGENT EXECUTION RECORDS:
 
 Generate the final output strictly following this exact structure:
 
-## **RADIOLOGY REPORT: BRAIN MRI**
+{r_title}
 
 ```text
 ===============================================================================
 PATIENT NAME: {p_name}              MRN: {p_id}
 DOB / AGE / SEX: 1972-04-10 / 54Y / M     EXAM DATE: {current_date_str}
 REFERRING PHYSICIAN: Dr. S. Rao, MD       ACCESSION: {accession_str}
-MODALITY: 3.0T MRI (Siemens Healthineers) STUDY: MRI Brain W & W/O Contrast
+{r_meta_mod}
 ===============================================================================
 ```
 
@@ -1264,54 +1625,58 @@ MODALITY: 3.0T MRI (Siemens Healthineers) STUDY: MRI Brain W & W/O Contrast
 {comp_text}
 
 ### **TECHNIQUE:**
-Multiplanar multisequence MRI of the brain before and after administration of Gadolinium contrast (0.1 mmol/kg). Sequences: Axial T1, T2, FLAIR, DWI/ADC, SWI, Post-T1 3D. Signal contrast prefiltered via automated Reinforcement Learning agent.
+{r_tech}
 
 ### **FINDINGS:**
-- **BRAIN PARENCHYMA:** Multiplanar signal intensity evaluation demonstrates structural findings compatible with {lvl2_str}.
-- **MASS EFFECT / HERNIATION:** No midline shift in mm, no ventricle effacement or structural herniation.
-- **DIFFUSION & VASCULAR:** No evidence of acute restricted diffusion on DWI/ADC mapping or major vascular territory ischemia.
-- **VENTRICLES & CISTERNS:** Ventricles and basal cisterns intact within normal limits for age.
-- **EXTRA-AXIAL SPACES & BONE:** Calvarium, skull base, and paranasal sinuses within normal limits.
+{r_findings}
 
 ### **IMPRESSION:**
-1. **Primary Diagnosis:** Multi-planar MRI feature analysis and hierarchical diagnostic network evaluation indicate findings compatible with {lvl2_str}.
-2. **Differential Diagnosis:** Clinical correlation recommended for primary vs. secondary inflammatory, infectious, or neoplastic etiologies.
-3. **Hierarchical AI Verification:** Level 1 ({lvl1_str}) and Level 2 ({lvl2_str}) hierarchical classification verified with {conf_percent} confidence.
+1. **Primary Diagnosis:** {modality_type} feature analysis and AI network evaluation indicate findings compatible with {lvl2_str}.
+2. **Differential & Cross-Modal Correlation:** Clinical correlation recommended alongside any concurrent organ-system imaging.
+3. **AI Verification:** Level 1 ({lvl1_str}) and Level 2 ({lvl2_str}) verified with {conf_percent} confidence.
 
 ### **RECOMMENDATIONS:**
-1. Urgent clinical correlation with physical examination, continuous video-EEG monitoring, and laboratory findings.
-2. Follow-up multi-sequence Brain MRI in 3 to 6 months to evaluate structural trajectory.
-3. Specialist consultation and multidisciplinary management as indicated.
+{r_recs}
 
 ### **CRITICAL RESULT NOTIFICATION:**
-Not applicable (No acute immediate life-threatening emergency identified).
+Not applicable (Requires physician correlation if acute deterioration occurs).
 
 ### **REPORT STATUS:**
 AI-Assisted Draft - Requires Verification by Licensed Radiologist
 """
         if self.gemini_ready:
             try:
+                gemini_payload = prompt
+                if comparison_images and len(comparison_images) >= 2:
+                    vision_instruction = (
+                        "\n\nMULTIMODAL VISUAL COMPARISON INSTRUCTION: "
+                        "Attached are the patient's chronological MRI images in order (older prior scan(s) first, current scan last). "
+                        "Visually inspect all attached scans side-by-side and incorporate observed interval structural changes "
+                        "(or stability / slice mismatch) directly into the COMPARISON, FINDINGS, and IMPRESSION sections."
+                    )
+                    gemini_payload = [prompt + vision_instruction] + list(comparison_images)
+
                 response = self.model.generate_content(
-                    prompt,
+                    gemini_payload,
                     generation_config={"max_output_tokens": 2048, "temperature": 0.2}
                 )
                 if hasattr(response, 'text') and response.text and "CLINICAL INDICATION" in response.text and "IMPRESSION" in response.text:
                     badge = "<div style='display: inline-block; background-color: #FEFCBF; border: 1px solid #FAF089; color: #744210; padding: 4px 12px; border-radius: 12px; font-weight: 700; font-size: 12px; margin-bottom: 15px;'>⚙️ Report Source: Radiologist Society Of North America (RSNA Encrypted DB Verified)</div>\n\n"
                     return badge + response.text
-                return self._generate_fallback_report(clean_query, p_name, p_id, textbook_results, historical_results, lvl1_str, lvl2_str, conf_percent, patient_symptoms, prior_history_text)
+                return self._generate_fallback_report(clean_query, p_name, p_id, textbook_results, historical_results, lvl1_str, lvl2_str, conf_percent, patient_symptoms, comp_text if comp_sections else prior_history_text, modality_type=modality_type)
             except Exception:
-                return self._generate_fallback_report(clean_query, p_name, p_id, textbook_results, historical_results, lvl1_str, lvl2_str, conf_percent, patient_symptoms, prior_history_text)
+                return self._generate_fallback_report(clean_query, p_name, p_id, textbook_results, historical_results, lvl1_str, lvl2_str, conf_percent, patient_symptoms, comp_text if comp_sections else prior_history_text, modality_type=modality_type)
         else:
-            return self._generate_fallback_report(clean_query, p_name, p_id, textbook_results, historical_results, lvl1_str, lvl2_str, conf_percent, patient_symptoms, prior_history_text)
+            return self._generate_fallback_report(clean_query, p_name, p_id, textbook_results, historical_results, lvl1_str, lvl2_str, conf_percent, patient_symptoms, comp_text if comp_sections else prior_history_text, modality_type=modality_type)
 
-    def _generate_fallback_report(self, query, patient_name, patient_id, textbook_docs, history_docs, level1_category=None, level2_diagnosis=None, confidence_str=None, patient_symptoms=None, prior_history_text=None):
+    def _generate_fallback_report(self, query, patient_name, patient_id, textbook_docs, history_docs, level1_category=None, level2_diagnosis=None, confidence_str=None, patient_symptoms=None, prior_history_text=None, modality_type="Brain MRI"):
         p_name = patient_name if (patient_name and str(patient_name).strip()) else "[DEMO PATIENT]"
         p_id = patient_id if (patient_id and str(patient_id).strip()) else "8492011"
         current_date_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
         acc_hash = abs(hash(p_id)) % 90000 + 10000
         accession_str = f"ACC-{acc_hash}"
 
-        lvl1 = level1_category if level1_category else "Brain MRI"
+        lvl1 = level1_category if level1_category else modality_type
         diagnosis = level2_diagnosis if level2_diagnosis else "Indicated Clinical Pathology"
         conf_str = confidence_str if confidence_str else "(Verified High Confidence)"
         
@@ -1321,35 +1686,41 @@ AI-Assisted Draft - Requires Verification by Licensed Radiologist
         if patient_symptoms and str(patient_symptoms).strip():
             clean_q = str(patient_symptoms).strip()
         elif not clean_q or "Give me a clinical breakdown" in clean_q:
-            clean_q = f"Evaluation of patient presentation and clinical symptoms for suspected brain pathology: {diagnosis}."
+            clean_q = f"Evaluation of patient presentation and clinical symptoms for suspected pathology: {diagnosis}."
 
         comp_str = "None available for direct comparison."
         if prior_history_text and str(prior_history_text).strip():
             comp_str = f"Prior patient history & reports uploaded for correlation:\n{prior_history_text.strip()}"
 
         textbook_raw = textbook_docs[0]['text'] if textbook_docs else ""
-        textbook_context_snippet = f"Multiplanar signal intensity evaluation demonstrates structural findings compatible with {diagnosis}."
-        
-        try:
-            db_entry = json.loads(textbook_raw)
-            if not level2_diagnosis:
-                diagnosis = db_entry.get("disease", "Indicated Clinical Pathology")
-            mri_list = "; ".join(db_entry.get("mri_findings", []))
-            textbook_context_snippet = f"{db_entry.get('disease')} - {db_entry.get('definition')}. Key findings: {mri_list}."
-        except Exception:
-            if textbook_raw:
-                textbook_context_snippet = textbook_raw
+        textbook_context_snippet = None
+        if "brain" in str(modality_type).lower() or "mri" in str(modality_type).lower():
+            textbook_context_snippet = f"Multiplanar signal intensity evaluation demonstrates structural findings compatible with {diagnosis}."
+            try:
+                db_entry = json.loads(textbook_raw)
+                if not level2_diagnosis:
+                    diagnosis = db_entry.get("disease", "Indicated Clinical Pathology")
+                mri_list = "; ".join(db_entry.get("mri_findings", []))
+                textbook_context_snippet = f"{db_entry.get('disease')} - {db_entry.get('definition')}. Key findings: {mri_list}."
+            except Exception:
+                if textbook_raw:
+                    textbook_context_snippet = textbook_raw
+
+        r_title, r_meta_mod, r_tech, r_findings, r_recs = self._build_modality_template(
+            modality_type, p_name, p_id, current_date_str, accession_str,
+            clean_q, comp_str, lvl1, diagnosis, conf_str, textbook_snippet=textbook_context_snippet
+        )
 
         badge = "<div style='display: inline-block; background-color: #FEFCBF; border: 1px solid #FAF089; color: #744210; padding: 4px 12px; border-radius: 12px; font-weight: 700; font-size: 12px; margin-bottom: 15px;'>⚙️ Report Source: Radiologist Society Of North America (RSNA Encrypted DB Verified)</div>\n\n"
         
-        fallback_txt = badge + f"""## **RADIOLOGY REPORT: BRAIN MRI**
+        fallback_txt = badge + f"""{r_title}
 
 ```text
 ===============================================================================
 PATIENT NAME: {p_name}              MRN: {p_id}
 DOB / AGE / SEX: 1972-04-10 / 54Y / M     EXAM DATE: {current_date_str}
 REFERRING PHYSICIAN: Dr. S. Rao, MD       ACCESSION: {accession_str}
-MODALITY: 3.0T MRI (Siemens Healthineers) STUDY: MRI Brain W & W/O Contrast
+{r_meta_mod}
 ===============================================================================
 ```
 
@@ -1360,31 +1731,24 @@ MODALITY: 3.0T MRI (Siemens Healthineers) STUDY: MRI Brain W & W/O Contrast
 {comp_str}
 
 ### **TECHNIQUE:**
-Multiplanar multisequence MRI of the brain before and after administration of Gadolinium contrast (0.1 mmol/kg). Sequences: Axial T1, T2, FLAIR, DWI/ADC, SWI, Post-T1 3D. Signal prefiltered via automated Reinforcement Learning agent.
+{r_tech}
 
 ### **FINDINGS:**
-- **BRAIN PARENCHYMA:** {textbook_context_snippet}
-- **MASS EFFECT / HERNIATION:** No midline shift in mm, no ventricle effacement or structural herniation.
-- **DIFFUSION & VASCULAR:** No acute restricted diffusion on DWI/ADC mapping or major vascular flow void abnormality.
-- **VENTRICLES & CISTERNS:** Ventricles and basal cisterns intact within normal limits for age.
-- **EXTRA-AXIAL SPACES & BONE:** Calvarium, skull base, and paranasal sinuses within normal limits.
+{r_findings}
 
 ### **IMPRESSION:**
-1. **Primary Diagnosis:** Multi-planar MRI feature analysis and hierarchical diagnostic network evaluation indicate findings compatible with {diagnosis}.
-2. **Differential Diagnosis:** Clinical correlation recommended for primary vs. secondary inflammatory, infectious, or neoplastic processes.
-3. **Hierarchical AI Verification:** Level 1 ({lvl1}) and Level 2 ({diagnosis}) classification verified with {conf_str}.
+1. **Primary Diagnosis:** {modality_type} feature analysis and AI evaluation indicate findings compatible with {diagnosis}.
+2. **Differential Diagnosis:** Clinical correlation recommended with concurrent multi-organ findings where applicable.
+3. **AI Verification:** Level 1 ({lvl1}) and Level 2 ({diagnosis}) classification verified with {conf_str}.
 
 ### **RECOMMENDATIONS:**
-1. Urgent clinical correlation with physical examination, continuous video-EEG monitoring, and laboratory findings.
-2. Follow-up multi-sequence Brain MRI in 3 to 6 months to evaluate structural trajectory.
-3. Specialist consultation and multidisciplinary management as indicated.
+{r_recs}
 
 ### **CRITICAL RESULT NOTIFICATION:**
-Not applicable (No acute immediate life-threatening emergency identified).
+Not applicable (Requires physician correlation if acute deterioration occurs).
 
 ### **REPORT STATUS:**
 AI-Assisted Draft - Requires Verification by Licensed Radiologist"""
-        return fallback_txt
         return fallback_txt
 
 
@@ -1826,7 +2190,11 @@ my_model_paths = {
     'metabolic':     find_file('metabolic_custom_specialist.pth') or 'metabolic_custom_specialist.pth',
     'neoplastic':    find_file('neoplastic_custom_specialist.pth') or 'neoplastic_custom_specialist.pth',
     'malignant':     find_file('liver_custom_malignant_classifier.pth') or 'liver_custom_malignant_classifier.pth',
-    'ductal':        find_file('liver_custom_Ductual_micro_final.pth') or 'liver_custom_Ductual_micro_final.pth'
+    'ductal':        find_file('liver_custom_Ductual_micro_final.pth') or 'liver_custom_Ductual_micro_final.pth',
+    'xray':          find_file('xray_maxvit_inference.pth') or find_file('best_xray_model_inference.pth') or find_file('best_xray_model.pth') or 'xray_maxvit_inference.pth',
+    'xray_mapping':  find_file('xray_class_to_idx.json') or '',
+    'ct':            find_file('ct_maxvit_inference.pth') or find_file('best_ct_model.pth') or 'ct_maxvit_inference.pth',
+    'ct_mapping':    find_file('ct_class_to_idx.json') or '',
 }
 
 Q_table = {}
@@ -1885,8 +2253,8 @@ def extract_text_from_history_files(file_list):
                 with open(filepath, 'r', encoding='utf-8', errors='ignore') as f:
                     text = f.read()
                 extracted_texts.append(f"--- [Prior Report: {filename}] ---\n{text.strip()}")
-            elif ext in ['.png', '.jpg', '.jpeg']:
-                extracted_texts.append(f"--- [Prior Scan Image: {filename}] ---\n(Prior imaging record provided for radiologist correlation)")
+            elif ext in ['.png', '.jpg', '.jpeg', '.dcm']:
+                extracted_texts.append(f"--- [Prior Scan Image: {filename}] ---\n(Prior MRI/imaging record queued for longitudinal visual & AI comparison)")
             else:
                 extracted_texts.append(f"--- [Prior Document: {filename}] ---")
         except Exception as e:
@@ -1895,10 +2263,409 @@ def extract_text_from_history_files(file_list):
     return "\n\n".join(extracted_texts)
 
 
-def analyze_scan(input_file, patient_name, patient_id, patient_symptoms=None, history_files=None):
+# ==============================================================================
+# 9B. HYBRID LONGITUDINAL MULTI-MRI COMPARISON ENGINE
+# ==============================================================================
+_LONGITUDINAL_EMB_THRESHOLD = 0.80
+_LONGITUDINAL_SSIM_THRESHOLD = 0.45
+
+
+def _compute_ssim_cv(img1_gray, img2_gray):
+    """Computes foreground-weighted Structural Similarity Index (SSIM) via OpenCV + NumPy."""
+    a = cv2.resize(img1_gray, (224, 224), interpolation=cv2.INTER_AREA).astype(np.float64)
+    b = cv2.resize(img2_gray, (224, 224), interpolation=cv2.INTER_AREA).astype(np.float64)
+    c1 = (0.01 * 255.0) ** 2
+    c2 = (0.03 * 255.0) ** 2
+
+    mu1 = cv2.GaussianBlur(a, (11, 11), 1.5)
+    mu2 = cv2.GaussianBlur(b, (11, 11), 1.5)
+    mu1_sq, mu2_sq, mu1_mu2 = mu1 * mu1, mu2 * mu2, mu1 * mu2
+
+    sigma1_sq = cv2.GaussianBlur(a * a, (11, 11), 1.5) - mu1_sq
+    sigma2_sq = cv2.GaussianBlur(b * b, (11, 11), 1.5) - mu2_sq
+    sigma12 = cv2.GaussianBlur(a * b, (11, 11), 1.5) - mu1_mu2
+
+    num = (2.0 * mu1_mu2 + c1) * (2.0 * sigma12 + c2)
+    den = (mu1_sq + mu2_sq + c1) * (sigma1_sq + sigma2_sq + c2)
+    ssim_map = num / np.maximum(den, 1e-8)
+
+    fg_mask = (a > 12.0) | (b > 12.0)
+    score = float(np.mean(ssim_map[fg_mask])) if np.any(fg_mask) else float(np.mean(ssim_map))
+    return float(np.clip(score, 0.0, 1.0))
+
+
+def _align_prior_to_current(prior_rgb, current_rgb):
+    """
+    Matches dimensions, normalizes foreground MRI intensity, and runs OpenCV ECC
+    rigid-body (Euclidean: rotation + translation) registration so minor patient
+    head tilt/shift is corrected without artificially stretching anatomy.
+    """
+    curr_h, curr_w = current_rgb.shape[:2]
+    prior_resized = cv2.resize(prior_rgb, (curr_w, curr_h), interpolation=cv2.INTER_AREA)
+
+    curr_gray = cv2.cvtColor(current_rgb, cv2.COLOR_RGB2GRAY).astype(np.float32)
+    prior_gray = cv2.cvtColor(prior_resized, cv2.COLOR_RGB2GRAY).astype(np.float32)
+
+    # Normalize intensity distribution inside tissue mask to reduce scanner contrast drift
+    fg_curr = curr_gray > 15.0
+    fg_prior = prior_gray > 15.0
+    if np.any(fg_curr) and np.any(fg_prior):
+        c_mean, c_std = float(np.mean(curr_gray[fg_curr])), max(float(np.std(curr_gray[fg_curr])), 1.0)
+        p_mean, p_std = float(np.mean(prior_gray[fg_prior])), max(float(np.std(prior_gray[fg_prior])), 1.0)
+        scaled = np.clip((prior_resized.astype(np.float32) - p_mean) * (c_std / p_std) + c_mean, 0, 255)
+        prior_norm = scaled.astype(np.uint8)
+        prior_gray_norm = cv2.cvtColor(prior_norm, cv2.COLOR_RGB2GRAY).astype(np.float32)
+    else:
+        prior_norm = prior_resized
+        prior_gray_norm = prior_gray
+
+    # Fast ECC rigid registration (Euclidean: rotation + shift only) at 224x224
+    try:
+        curr_small = cv2.resize(curr_gray, (224, 224), interpolation=cv2.INTER_AREA) / 255.0
+        prior_small = cv2.resize(prior_gray_norm, (224, 224), interpolation=cv2.INTER_AREA) / 255.0
+        warp_mat = np.eye(2, 3, dtype=np.float32)
+        criteria = (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 40, 1e-4)
+        _, warp_mat = cv2.findTransformECC(curr_small, prior_small, warp_mat, cv2.MOTION_EUCLIDEAN, criteria)
+        # Scale translation back to full target resolution
+        warp_mat[0, 2] *= (curr_w / 224.0)
+        warp_mat[1, 2] *= (curr_h / 224.0)
+        aligned = cv2.warpAffine(
+            prior_norm, warp_mat, (curr_w, curr_h),
+            flags=cv2.INTER_LINEAR + cv2.WARP_INVERSE_MAP,
+            borderMode=cv2.BORDER_CONSTANT, borderValue=(0, 0, 0)
+        )
+        return aligned
+    except Exception:
+        return prior_norm
+
+
+def _create_progression_heatmap(prior_aligned_rgb, current_rgb):
+    """
+    Computes a foreground-masked progression heatmap highlighting localized interval
+    intensity changes between the aligned prior MRI and current MRI.
+    """
+    curr_g = cv2.cvtColor(current_rgb, cv2.COLOR_RGB2GRAY).astype(np.float32)
+    prior_g = cv2.cvtColor(prior_aligned_rgb, cv2.COLOR_RGB2GRAY).astype(np.float32)
+
+    fg_mask = (curr_g > 18.0) | (prior_g > 18.0)
+    raw_diff = cv2.absdiff(curr_g, prior_g)
+    smooth_diff = cv2.GaussianBlur(raw_diff, (5, 5), 0) * fg_mask.astype(np.float32)
+
+    changed_pixels = int(np.sum((smooth_diff > 22.0) & fg_mask))
+    fg_pixels = max(int(np.sum(fg_mask)), 1)
+    change_pct = (changed_pixels / fg_pixels) * 100.0
+
+    # Render clean overlay where unchanged anatomy remains crisp
+    heat_norm = np.clip(smooth_diff / 90.0 * 255.0, 0, 255).astype(np.uint8)
+    heat_color = cv2.cvtColor(cv2.applyColorMap(heat_norm, cv2.COLORMAP_JET), cv2.COLOR_BGR2RGB)
+    blended = cv2.addWeighted(current_rgb, 0.55, heat_color, 0.45, 0)
+
+    overlay = current_rgb.copy()
+    hot_mask = (smooth_diff > 18.0) & fg_mask
+    overlay[hot_mask] = blended[hot_mask]
+    return overlay, float(change_pct)
+
+
+def _load_uploaded_history_scans(history_files):
+    """Extracts historical scan arrays (PNG/JPG/JPEG/DCM) in chronological order."""
+    if not history_files:
+        return []
+    file_list = history_files if isinstance(history_files, list) else [history_files]
+    scans = []
+    for file_obj in file_list:
+        if file_obj is None:
+            continue
+        fpath = file_obj.name if hasattr(file_obj, "name") else str(file_obj)
+        fname = os.path.basename(fpath)
+        ext = os.path.splitext(fname)[1].lower()
+        if ext not in (".png", ".jpg", ".jpeg", ".dcm", ".dicom"):
+            continue
+        try:
+            img_arr = load_medical_image(fpath)
+            sort_ts = os.path.getmtime(fpath) if os.path.exists(fpath) else 0.0
+            if ext == ".dcm" and PYDICOM_AVAILABLE:
+                try:
+                    ds = pydicom.dcmread(fpath, stop_before_pixels=True)
+                    study_dt = str(getattr(ds, "StudyDate", "") or "")
+                    if len(study_dt) == 8 and study_dt.isdigit():
+                        sort_ts = datetime.datetime.strptime(study_dt, "%Y%m%d").timestamp()
+                        fname = f"{fname} ({study_dt[:4]}-{study_dt[4:6]}-{study_dt[6:]})"
+                except Exception:
+                    pass
+            scans.append({
+                "label": fname,
+                "filepath": fpath,
+                "source": "Uploaded History",
+                "timestamp": sort_ts,
+                "img": img_arr,
+                "db_diag": None,
+                "db_conf": None,
+            })
+        except Exception as e:
+            print(f"⚠️ Skipping unreadable history image '{fname}': {e}")
+
+    scans.sort(key=lambda item: (item["timestamp"], item["label"]))
+    return scans
+
+
+def _classify_progression_status(prior_entries, current_info):
+    """Determines overall clinical progression badge from matched longitudinal scans."""
+    matched = [e for e in prior_entries if e.get("slice_match")]
+    if not matched:
+        return "🟡 Slice / Sequence Mismatch (Visual Subtraction Blocked — AI Timeline Only)"
+
+    best = max(matched, key=lambda e: e["emb_sim"] + e["ssim"])
+    delta_pct = best.get("change_pct") or 0.0
+    curr_lvl2 = current_info.get("lvl2", "")
+    prev_lvl2 = best.get("lvl2", "")
+    conf_shift = (current_info.get("lvl2_conf", 0.0) - best.get("lvl2_conf", 0.0)) * 100.0
+
+    if curr_lvl2 != prev_lvl2 and "Healthy" in curr_lvl2:
+        return "🟢 Potential Regression / Resolution Observed"
+    if (curr_lvl2 != prev_lvl2 and "Healthy" in prev_lvl2) or delta_pct >= 8.0 or conf_shift >= 10.0:
+        return "🔴 Interval Change / Potential Progression Detected"
+    if delta_pct >= 3.5:
+        return "🟠 Mild Interval Signal Shift — Radiologist Correlation Advised"
+    return "🟢 Radiologically Stable Interval"
+
+
+def compare_longitudinal_scans(current_proc_img, current_info, history_files, db_client, patient_id, Q_table, hub):
+    """
+    Hybrid Longitudinal Multi-MRI Comparison Engine:
+      1. Gathers prior MRIs from uploaded history files + MongoDB/S3 patient records.
+      2. Runs RL Preprocessor + ResNet-50 Embedding + Hierarchical Classifier on each prior scan.
+      3. Gates pixel subtraction via ResNet-50 Cosine Similarity + OpenCV SSIM to avoid false alarms.
+      4. Generates progression heatmap + timeline summary + multimodal PIL images for Gemini Vision.
+    """
+    from PIL import Image as _PILImage
+
+    uploaded_scans = _load_uploaded_history_scans(history_files)
+    db_scans = fetch_patient_db_history(db_client, patient_id, max_scans=4)
+
+    # Combine uploaded + DB scans (preserve distinct file paths even if filenames match)
+    combined_priors = []
+    seen_keys = set()
+    for item in db_scans + uploaded_scans:
+        dedup_key = (item.get("source"), item.get("filepath") or item["label"])
+        if dedup_key not in seen_keys:
+            seen_keys.add(dedup_key)
+            combined_priors.append(item)
+
+    if not combined_priors:
+        empty_md = "*No prior MRIs provided or found in Patient DB history. Upload prior MRI(s) under History or reuse an existing Patient ID to compare scans over time.*"
+        return empty_md, [], "", []
+
+    curr_emb = current_info["embedding"]
+    curr_gray = cv2.cvtColor(current_proc_img, cv2.COLOR_RGB2GRAY)
+
+    evaluated_entries = []
+    for idx, prior in enumerate(combined_priors, 1):
+        if prior.get("img") is None:
+            evaluated_entries.append({
+                "order": f"Prior #{idx}",
+                "label": prior["label"],
+                "source": prior["source"],
+                "lvl1": "DB Metadata",
+                "lvl2": prior.get("db_diag") or "Unknown",
+                "lvl2_conf": float(prior.get("db_conf") or 0.0),
+                "emb_sim": 0.0,
+                "ssim": 0.0,
+                "slice_match": False,
+                "change_pct": None,
+                "proc_img": None,
+                "heatmap": None,
+                "note": "Image unavailable (Metadata only)",
+            })
+            continue
+
+        prior_proc, _, _ = process_image_with_agent_and_hub(prior["img"], Q_table, hub)
+        prior_info = hub.get_embedding_and_prediction(prior_proc)
+        emb_sim = float(torch.nn.functional.cosine_similarity(curr_emb, prior_info["embedding"]).item())
+
+        aligned_prior = _align_prior_to_current(prior_proc, current_proc_img)
+        aligned_gray = cv2.cvtColor(aligned_prior, cv2.COLOR_RGB2GRAY)
+        ssim_score = _compute_ssim_cv(aligned_gray, curr_gray)
+
+        is_match = (emb_sim >= _LONGITUDINAL_EMB_THRESHOLD) and (ssim_score >= _LONGITUDINAL_SSIM_THRESHOLD)
+        if is_match:
+            heatmap_overlay, change_pct = _create_progression_heatmap(aligned_prior, current_proc_img)
+            note = f"Matched Slice (Sim {emb_sim:.2f}, SSIM {ssim_score:.2f})"
+        else:
+            heatmap_overlay, change_pct = None, None
+            note = f"⚠️ Different Slice/Seq (Sim {emb_sim:.2f}, SSIM {ssim_score:.2f})"
+
+        evaluated_entries.append({
+            "order": f"Prior #{idx}",
+            "label": prior["label"],
+            "source": prior["source"],
+            "lvl1": prior_info["lvl1"],
+            "lvl2": prior_info["lvl2"],
+            "lvl2_conf": prior_info["lvl2_conf"],
+            "emb_sim": emb_sim,
+            "ssim": ssim_score,
+            "slice_match": is_match,
+            "change_pct": change_pct,
+            "proc_img": prior_proc,
+            "heatmap": heatmap_overlay,
+            "note": note,
+        })
+
+    status_badge = _classify_progression_status(evaluated_entries, current_info)
+
+    # Build Markdown Longitudinal Timeline Table
+    rows = []
+    for e in evaluated_entries:
+        delta_str = f"{e['change_pct']:.1f}%" if e["change_pct"] is not None else "N/A (Blocked)"
+        rows.append(
+            f"| {e['order']} (`{e['label']}`) | {e['source']} | {e['lvl2']} | "
+            f"{e['lvl2_conf']*100:.1f}% | {e['note']} | {delta_str} |"
+        )
+    rows.append(
+        f"| **Current Scan** | Active Session | **{current_info['lvl2']}** | "
+        f"**{current_info['lvl2_conf']*100:.1f}%** | Reference Baseline (Sim 1.00) | — |"
+    )
+
+    longitudinal_md = (
+        f"### 📈 Longitudinal Multi-MRI Comparison\n"
+        f"**Progression Assessment:** {status_badge}\n\n"
+        f"| Timepoint | Source | AI Diagnosis (Level 2) | Confidence | Slice Compatibility | Visual Delta % |\n"
+        f"| :--- | :--- | :--- | :--- | :--- | :--- |\n"
+        + "\n".join(rows)
+    )
+
+    # Build Gradio Gallery items + Vision PIL images (up to 3 most relevant priors + Current + Best Heatmap)
+    visual_entries = [e for e in evaluated_entries if e["proc_img"] is not None]
+    gallery_items = []
+    vision_images = []
+
+    for e in visual_entries[-3:]:
+        caption = f"{e['order']}: {e['label']} | {e['lvl2']} ({e['lvl2_conf']*100:.1f}%)"
+        gallery_items.append((e["proc_img"], caption))
+        vision_images.append(_PILImage.fromarray(e["proc_img"].astype("uint8")).resize((384, 384)))
+
+    gallery_items.append((
+        current_proc_img,
+        f"Current Scan | {current_info['lvl2']} ({current_info['lvl2_conf']*100:.1f}%)"
+    ))
+    vision_images.append(_PILImage.fromarray(current_proc_img.astype("uint8")).resize((384, 384)))
+
+    matched_entries = [e for e in visual_entries if e["heatmap"] is not None]
+    if matched_entries:
+        best_match = max(matched_entries, key=lambda e: e["emb_sim"] + e["ssim"])
+        gallery_items.append((
+            best_match["heatmap"],
+            f"Progression Heatmap vs {best_match['order']} ({best_match['change_pct']:.1f}% Changed Area)"
+        ))
+
+    # Plain-text longitudinal summary for Gemini & Offline RAG Fallback
+    rag_lines = [f"Longitudinal Overall Status: {status_badge}"]
+    for e in evaluated_entries:
+        delta_txt = f"{e['change_pct']:.1f}% pixel delta" if e["change_pct"] is not None else "pixel subtraction blocked due to slice/sequence mismatch"
+        rag_lines.append(
+            f"- {e['order']} [{e['label']} / {e['source']}]: Level1={e['lvl1']}, Level2={e['lvl2']} ({e['lvl2_conf']*100:.1f}%), "
+            f"EmbeddingSim={e['emb_sim']:.2f}, SSIM={e['ssim']:.2f} ({delta_txt})"
+        )
+    rag_lines.append(
+        f"- Current Scan: Level1={current_info['lvl1']}, Level2={current_info['lvl2']} ({current_info['lvl2_conf']*100:.1f}%)"
+    )
+
+    return longitudinal_md, gallery_items, "\n".join(rag_lines), vision_images
+
+
+SESSION_MODALITY_CACHE = {}
+
+_NEURO_SYMPTOM_KEYWORDS = (
+    "seizure", "confusion", "headache", "ataxia", "drowsy", "neuro",
+    "encephalitis", "weakness", "vision", "blurred", "dizz", "delirium", "stroke"
+)
+
+
+def _resolve_modality_mode(modality_label):
+    text = str(modality_label or "").lower()
+    if "x-ray" in text or "xray" in text:
+        return "xray"
+    if "kidney" in text or "ct" in text:
+        return "ct"
+    return "mri"
+
+
+def _record_and_build_cross_modal_context(patient_id, mode_key, lvl1, lvl2, conf, symptoms_text):
+    """
+    Stores current session scan finding per patient_id and builds cross-modality
+    triage alerts & RAG context when Chest X-Ray, Kidney CT, and Brain MRI are combined.
+    """
+    pid_key = str(patient_id).strip().lower() if (patient_id and str(patient_id).strip()) else "__active_session__"
+    patient_hist = SESSION_MODALITY_CACHE.setdefault(pid_key, {})
+    prior_other_modalities = {k: v for k, v in patient_hist.items() if k != mode_key}
+
+    patient_hist[mode_key] = {
+        "lvl1": lvl1,
+        "lvl2": lvl2,
+        "conf": float(conf),
+        "timestamp": datetime.datetime.now().strftime("%Y-%m-%d %H:%M"),
+    }
+
+    sym_low = str(symptoms_text or "").lower()
+    has_neuro_symptoms = any(kw in sym_low for kw in _NEURO_SYMPTOM_KEYWORDS)
+
+    alert_lines = []
+    rag_cross_lines = []
+
+    if prior_other_modalities:
+        rag_cross_lines.append("Cross-Modality Session Findings for Same Patient:")
+        for other_k, info in prior_other_modalities.items():
+            other_name = {"xray": "Chest X-Ray", "ct": "Kidney CT", "mri": "Brain/Liver MRI"}.get(other_k, other_k)
+            rag_cross_lines.append(f"- Prior {other_name} ({info['timestamp']}): {info['lvl2']} ({info['conf']*100:.1f}%)")
+
+    if mode_key == "xray":
+        alert_lines.append(f"### 🫁 Chest X-Ray Triage Summary\n* **Classification:** `{lvl2}` ({conf*100:.1f}%)")
+        if lvl2 in ("COVID-19", "Viral Pneumonia", "Lung Opacity") and has_neuro_symptoms:
+            alert_lines.append(
+                "\n🚨 **CROSS-MODALITY TRIAGE ESCALATION:** Pulmonary finding (`" + lvl2 + "`) combined with neurological symptoms detected. "
+                "**Immediate follow-up Brain MRI recommended** to rule out CNS involvement (e.g., Encephalitis / Cerebellitis / Brain Metastasis) — "
+                "switch Modality to **🧠 Brain / Liver MRI** above using the same Patient ID to analyze without delay."
+            )
+            rag_cross_lines.append(
+                f"TRIAGE ESCALATION: {lvl2} detected alongside neurological symptoms ({symptoms_text}); urgent Brain MRI recommended."
+            )
+        elif lvl2 in ("COVID-19", "Viral Pneumonia", "Lung Opacity"):
+            alert_lines.append(
+                f"\n⚠️ **Pulmonary Finding Detected (`{lvl2}`):** Correlate with SpO2, fever, and respiratory lab/PCR panel or follow-up Chest CT. "
+                "*(Brain MRI is NOT indicated unless neurological symptoms such as seizures, confusion, or severe headache are present.)*"
+            )
+        else:
+            alert_lines.append("\n✅ **Baseline Clear:** No acute pulmonary opacity or viral pneumonia detected on Chest X-Ray.")
+    elif mode_key == "ct":
+        alert_lines.append(f"### 🩻 Kidney CT Scan Triage Summary\n* **Classification:** `{lvl2}` ({conf*100:.1f}%)")
+        if lvl2 in ("Tumor", "Cyst") and ("mri" in prior_other_modalities and "tuberous" in prior_other_modalities["mri"]["lvl2"].lower()):
+            alert_lines.append(
+                "\n🔗 **Multi-Organ TSC Correlation:** Renal lesion (`" + lvl2 + "`) correlates with prior Brain MRI finding "
+                "(`Tuberous Sclerosis`). Recommend chest screening via **🫁 Chest X-Ray** to complete multi-organ surveillance."
+            )
+        elif lvl2 in ("Tumor", "Cyst", "Stone"):
+            alert_lines.append(
+                "\n⚠️ **Renal Finding Detected:** Correlate with renal function tests (eGFR/creatinine). "
+                "For systemic syndromes (e.g., Tuberous Sclerosis Complex), correlate with Brain MRI and Chest imaging in this workspace."
+            )
+        else:
+            alert_lines.append("\n✅ **Renal Parenchyma Normal:** No cyst, stone, or focal mass detected.")
+
+    if prior_other_modalities:
+        linked = " | ".join([
+            f"{ {'xray':'🫁 Chest X-Ray','ct':'🩻 Kidney CT','mri':'🧠 Brain/Liver MRI'}.get(k, k) }: `{v['lvl2']}` ({v['conf']*100:.1f}%)"
+            for k, v in prior_other_modalities.items()
+        ])
+        alert_lines.append(f"\n**🔗 Linked Earlier Scans (Same Patient ID):** {linked}")
+
+    return "\n".join(alert_lines), "\n".join(rag_cross_lines)
+
+
+def analyze_scan(input_file, patient_name, patient_id, patient_symptoms=None, history_files=None, modality="🧠 Brain / Liver MRI"):
     global db_client, db_status
+    mode_key = _resolve_modality_mode(modality)
+    default_long_md = "*Upload prior MRI(s) under History or reuse an existing Patient ID to enable multi-MRI comparison over time.*"
     if input_file is None:
-        yield None, None, "⚠️ Please upload a scan slice first.", "N/A", "N/A", "0.0%", "N/A (S3 Offline)", "", "⚠️ Inference aborted: No input image."
+        yield None, None, "⚠️ Please upload a scan slice first.", "N/A", "N/A", "0.0%", "N/A (S3 Offline)", "", "⚠️ Inference aborted: No input image.", default_long_md, []
         return
         
     filepath = input_file.name if hasattr(input_file, 'name') else str(input_file)
@@ -1919,36 +2686,109 @@ def analyze_scan(input_file, patient_name, patient_id, patient_symptoms=None, hi
     try:
         input_img = load_medical_image(filepath)
     except Exception as e:
-        yield None, None, f"❌ Image Loading Error: {e}", "N/A", "N/A", "0.0%", "N/A (S3 Offline)", "", f"❌ Image Loading Error: {e}"
+        err_msg = f"❌ Image Loading Error: {e}"
+        yield None, None, err_msg, "N/A", "N/A", "0.0%", "N/A (S3 Offline)", "", err_msg, err_msg, []
         return
 
+    # ==========================================================================
+    # PATH A: CHEST X-RAY OR KIDNEY CT (MaxViT-Tiny Pipeline)
+    # ==========================================================================
+    if mode_key in ("xray", "ct"):
+        rag_modality_name = "Chest X-Ray" if mode_key == "xray" else "Kidney CT"
+        try:
+            processed_img, lvl1_label, pred_label, confidence, prep_logs, is_loaded = hub.predict_xray_or_ct(input_img, mode_key)
+        except Exception as e:
+            err_msg = f"❌ {rag_modality_name} Inference Error: {e}"
+            yield input_img, input_img, err_msg, "N/A", "N/A", "0.0%", "N/A (S3 Offline)", "", err_msg, err_msg, []
+            return
+
+        triage_md, cross_rag_txt = _record_and_build_cross_modal_context(
+            patient_id, mode_key, lvl1_label, pred_label, confidence, symptoms_text
+        )
+        combined_history_txt = "\n\n".join([t for t in (cross_rag_txt, history_docs_text) if t])
+        gallery_view = []  # Longitudinal gallery is reserved exclusively for historical scan comparisons
+
+        pending_report = f"""<div style='padding: 16px; background-color: #EBF8FF; border: 1px solid #BEE3F8; border-radius: 8px; color: #2B6CB0; font-weight: 600;'>
+🤖 <b>Gemini AI is generating your {rag_modality_name} clinical radiology report...</b>
+</div>"""
+        yield input_img, processed_img, prep_logs, lvl1_label, pred_label, f"{confidence*100:.1f}%", "Uploading in background...", doc_id_str, pending_report, triage_md, gallery_view
+
+        try:
+            query_txt = symptoms_text if symptoms_text else f"Clinical evaluation of {rag_modality_name} findings: {pred_label}."
+            rag_report = rag_pipeline.run_query(
+                query_txt,
+                patient_name=patient_name,
+                patient_id=patient_id,
+                level1_category=lvl1_label,
+                level2_diagnosis=pred_label,
+                confidence=confidence,
+                is_low_confidence=(not is_loaded) or (confidence < 0.70),
+                level2_executed=is_loaded,
+                patient_symptoms=symptoms_text,
+                prior_history_text=combined_history_txt,
+                longitudinal_summary_text=cross_rag_txt,
+                modality_type=rag_modality_name
+            )
+        except Exception as e:
+            rag_report = f"⚠️ RAG Pipeline Error: {e}"
+
+        bg_executor.submit(bg_save_task, filepath, [f"{mode_key}_clahe_letterbox"], confidence, f"{rag_modality_name}: {pred_label}", patient_name, patient_id, doc_id)
+        save_label = "Saved to MongoDB & S3 ✓" if is_loaded else "Weights missing (check logs)"
+        yield input_img, processed_img, prep_logs, lvl1_label, pred_label, f"{confidence*100:.1f}%", save_label, doc_id_str, rag_report, triage_md, gallery_view
+        return
+
+    # ==========================================================================
+    # PATH B: BRAIN / LIVER MRI (Existing RL + Hierarchical + Longitudinal Flow)
+    # ==========================================================================
     # 1. Run classifier-guided RL Preprocessor (< 0.4s)
+    rl_logs = ""
     try:
         processed_img, actions, rl_logs = process_image_with_agent_and_hub(input_img, Q_table, hub)
     except Exception as e:
-        yield input_img, input_img, rl_logs, "N/A", "N/A", "0.0%", "N/A (S3 Offline)", "", f"❌ Preprocessing Error: {e}"
+        err_msg = f"❌ Preprocessing Error: {e}"
+        yield input_img, input_img, f"{rl_logs}\n{err_msg}".strip(), "N/A", "N/A", "0.0%", "N/A (S3 Offline)", "", err_msg, err_msg, []
         return
 
-    # 2. Run Classification Hub (< 0.2s)
+    # 2. Run Classification Hub & Extract 2048-D ResNet-50 Embedding (< 0.2s)
     try:
-        img_tensor = hub._tensor_from_np(processed_img)
-        with torch.no_grad():
-            gen_probs = torch.nn.functional.softmax(hub.gen(img_tensor), dim=1)
-            gen_conf, gen_idx = torch.max(gen_probs, 1)
-            generalist_pred = hub.gen_classes[gen_idx.item()]
-            
-        label, confidence = hub.diagnose_array(processed_img)
+        curr_info = hub.get_embedding_and_prediction(processed_img)
+        generalist_pred = curr_info["lvl1"]
+        label = curr_info["lvl2"]
+        confidence = curr_info["lvl2_conf"]
     except Exception as e:
-        yield input_img, processed_img, rl_logs, "N/A", "N/A", "0.0%", "N/A (S3 Offline)", "", f"❌ Classification Error: {e}"
+        err_msg = f"❌ Classification Error: {e}"
+        yield input_img, processed_img, f"{rl_logs}\n{err_msg}".strip(), "N/A", "N/A", "0.0%", "N/A (S3 Offline)", "", err_msg, err_msg, []
         return
+
+    mri_cross_banner, cross_rag_txt = _record_and_build_cross_modal_context(
+        patient_id, "mri", generalist_pred, label, confidence, symptoms_text
+    )
+    combined_history_txt = "\n\n".join([t for t in (cross_rag_txt, history_docs_text) if t])
+
+    weights_warning = ""
+    if not hub.generalist_loaded:
+        weights_warning = "⚠️ **Missing Weight Files (`rlagent.wt`):** Running with uninitialized weights on Kaggle/local host. Attach your trained `.wt`/`.pth` files in `/kaggle/input` or working directory for clinical predictions.\n\n"
+        rl_logs = f"⚠️ Generalist weights (rlagent.wt) not found — using initialized model.\n{rl_logs}"
 
     # 3. STAGE 1 INSTANT UI RESPONSE (< 1.0s Total Time)
     pending_report = """<div style='padding: 16px; background-color: #EBF8FF; border: 1px solid #BEE3F8; border-radius: 8px; color: #2B6CB0; font-weight: 600;'>
 🤖 <b>Gemini AI is generating your detailed clinical justification report...</b><br/>
-<span style='font-size: 12px; color: #4A5568;'>Your scan preprocessed images, RL metrics, and classification scores are displayed above. The full report will appear below shortly as you review your patient data.</span>
+<span style='font-size: 12px; color: #4A5568;'>Your scan preprocessed images, RL metrics, and classification scores are displayed above. The full report and longitudinal comparison will appear below shortly.</span>
 </div>"""
 
-    yield input_img, processed_img, rl_logs, generalist_pred, label, f"{confidence*100:.1f}%", "Uploading in background...", doc_id_str, pending_report
+    yield input_img, processed_img, rl_logs, generalist_pred, label, f"{confidence*100:.1f}%", "Uploading in background...", doc_id_str, pending_report, "⏳ *Running hybrid longitudinal multi-MRI comparison...*", []
+
+    # 3B. Run Hybrid Longitudinal Multi-MRI Comparison (Uploaded History + MongoDB/S3)
+    try:
+        longitudinal_md, longitudinal_gallery, longitudinal_rag_text, vision_images = compare_longitudinal_scans(
+            processed_img, curr_info, history_files, db_client, patient_id, Q_table, hub
+        )
+        prefix_notes = "\n".join([n for n in (weights_warning.strip(), mri_cross_banner.strip()) if n])
+        if prefix_notes:
+            longitudinal_md = f"{prefix_notes}\n\n{longitudinal_md}"
+    except Exception as e:
+        longitudinal_md = f"{weights_warning}⚠️ Longitudinal comparison skipped: {e}"
+        longitudinal_gallery, longitudinal_rag_text, vision_images = [], "", []
 
     # 4. Handle threshold guardrail logic
     is_low_conf = ("Low Confidence" in label) or (confidence < 0.90)
@@ -1963,7 +2803,10 @@ def analyze_scan(input_file, patient_name, patient_id, patient_symptoms=None, hi
             is_low_confidence=True,
             level2_executed=False,
             patient_symptoms=symptoms_text,
-            prior_history_text=history_docs_text
+            prior_history_text=combined_history_txt,
+            longitudinal_summary_text=longitudinal_rag_text,
+            comparison_images=vision_images,
+            modality_type="Brain MRI"
         )
         bg_executor.submit(
             bg_save_task,
@@ -1975,10 +2818,10 @@ def analyze_scan(input_file, patient_name, patient_id, patient_symptoms=None, hi
             patient_id,
             doc_id
         )
-        yield input_img, processed_img, rl_logs, generalist_pred, label, f"{confidence*100:.1f}%", "Saved to offline queue ✓", doc_id_str, rag_report
+        yield input_img, processed_img, rl_logs, generalist_pred, label, f"{confidence*100:.1f}%", "Saved to offline queue ✓", doc_id_str, rag_report, longitudinal_md, longitudinal_gallery
         return
 
-    # 5. STAGE 2: GENERATE FULL GEMINI LLM REPORT IN BACKGROUND
+    # 5. STAGE 2: GENERATE FULL MULTIMODAL GEMINI LLM REPORT IN BACKGROUND
     try:
         if symptoms_text:
             clean_clinical_query = f"Patient presentation & symptoms: {symptoms_text}"
@@ -1995,7 +2838,10 @@ def analyze_scan(input_file, patient_name, patient_id, patient_symptoms=None, hi
             is_low_confidence=False,
             level2_executed=True,
             patient_symptoms=symptoms_text,
-            prior_history_text=history_docs_text
+            prior_history_text=combined_history_txt,
+            longitudinal_summary_text=longitudinal_rag_text,
+            comparison_images=vision_images,
+            modality_type="Brain MRI"
         )
     except Exception as e:
         rag_report = f"⚠️ RAG Pipeline Error: {e}"
@@ -2012,11 +2858,13 @@ def analyze_scan(input_file, patient_name, patient_id, patient_symptoms=None, hi
         doc_id
     )
     
-    # 6. STAGE 2 UI RESPONSE: POPULATE FULL CLINICAL REPORT
-    yield input_img, processed_img, rl_logs, generalist_pred, label, f"{confidence*100:.1f}%", "Saved to MongoDB & S3 ✓", doc_id_str, rag_report
+    # 6. STAGE 2 UI RESPONSE: POPULATE FULL CLINICAL REPORT & LONGITUDINAL COMPARISON
+    yield input_img, processed_img, rl_logs, generalist_pred, label, f"{confidence*100:.1f}%", "Saved to MongoDB & S3 ✓", doc_id_str, rag_report, longitudinal_md, longitudinal_gallery
 
 def reset_workspace():
-    return None, "", "", "", None, None, None, "", "", "", "", "", None, "", "", ""
+    default_hist_md = "📎 **Attached History Files (0):** *Click `➕ Add Prior MRI / PDF / Report` above to attach past scans or reports.*"
+    default_long_md = "*Upload prior MRI(s) under History or reuse an existing Patient ID to enable multi-MRI comparison over time.*"
+    return "🧠 Brain / Liver MRI", None, "", "", "", None, [], default_hist_md, None, None, "", "", "", "", "", None, "", "", "", default_long_md, []
 
 custom_theme = gr.themes.Soft(
     primary_hue="blue",
@@ -2294,6 +3142,10 @@ custom_css = """
     --block-border-color: #E2E8F0 !important;
     --block-title-text-color: #0F172A !important;
     --block-label-background-fill: #F1F5F9 !important;
+    --table-odd-background-fill: #FFFFFF !important;
+    --table-even-background-fill: #F8FAFC !important;
+    --table-row-focus: #EFF6FF !important;
+    --table-border-color: #E2E8F0 !important;
     --block-label-text-color: #0F172A !important;
     --input-background-fill: #FFFFFF !important;
     --input-border-color: #CBD5E1 !important;
@@ -2643,12 +3495,34 @@ th {
 td {
     border-bottom: 1px solid #F1F5F9 !important;
     color: #0F172A !important;
+    background-color: #FFFFFF !important;
+}
+
+.file-preview, .file-preview tr, .file-preview td, .file-preview a {
+    background-color: #F8FAFC !important;
+    color: #0F172A !important;
 }
 
 .center-upload-card {
-    max-width: 650px !important;
+    max-width: 720px !important;
     margin: 0 auto 24px auto !important;
     text-align: center !important;
+}
+
+.modality-radio-row .wrap {
+    display: flex !important;
+    flex-direction: row !important;
+    flex-wrap: nowrap !important;
+    justify-content: center !important;
+    align-items: center !important;
+    gap: 10px !important;
+}
+
+.modality-radio-row .wrap label {
+    white-space: nowrap !important;
+    padding: 8px 14px !important;
+    font-size: 13px !important;
+    flex: 0 0 auto !important;
 }
 
 .action-btn-row {
@@ -2931,10 +3805,17 @@ with gr.Blocks(title="SetConnect Diagnostic Workstation", theme=custom_theme) as
                     with gr.Row():
                         patient_name_input = gr.Textbox(label="Patient Name", placeholder="Enter patient name...", scale=1)
                         patient_id_input = gr.Textbox(label="Patient ID", placeholder="Enter patient ID...", scale=1)
+
+                    modality_selector = gr.Radio(
+                        choices=["🧠 Brain / Liver MRI", "🫁 Chest X-Ray", "🩻 Kidney CT Scan"],
+                        value="🧠 Brain / Liver MRI",
+                        label="🔬 Select Scan Modality",
+                        elem_classes="modality-radio-row"
+                    )
                     
                     input_image = gr.File(
-                        file_types=[".png", ".jpg", ".jpeg", ".dcm"],
-                        label="Upload Scan (JPEG/PNG/DICOM)"
+                        file_types=None,
+                        label="Upload Current Scan (JPEG / PNG / DICOM)"
                     )
 
                 # 2. Separate Clinical History & Previous Reports Card Container
@@ -2944,7 +3825,7 @@ with gr.Blocks(title="SetConnect Diagnostic Workstation", theme=custom_theme) as
                             <span style="font-size: 20px;">🩺</span>
                             <div>
                                 <h3 style="margin: 0; color: #0F172A; font-weight: 700; font-size: 16px;">Patient Symptoms & Previous History Reports</h3>
-                                <p style="margin: 2px 0 0 0; color: #64748B; font-size: 12.5px;">Type clinical presentation and upload prior medical reports (PDF, TXT, DOCX, Images) for Gemini AI context.</p>
+                                <p style="margin: 2px 0 0 0; color: #64748B; font-size: 12.5px;">Type clinical presentation and upload prior medical reports (PDF, TXT, DOCX) + prior MRI scans (PNG, JPG, DICOM). You can upload multiple files at once or across separate clicks.</p>
                             </div>
                         </div>
                     """)
@@ -2953,10 +3834,25 @@ with gr.Blocks(title="SetConnect Diagnostic Workstation", theme=custom_theme) as
                         placeholder="Type clinical presentation, symptoms, patient history (e.g. 54yo male presenting with progressive headache, localized motor deficits, and seizures for 2 weeks...)",
                         lines=3
                     )
+                    history_files_state = gr.State([])
+                    with gr.Row():
+                        add_history_btn = gr.UploadButton(
+                            "➕ Add Prior MRI / PDF / Report",
+                            file_count="multiple",
+                            file_types=None,
+                            variant="secondary",
+                            scale=2
+                        )
+                        clear_history_btn = gr.Button("🗑️ Clear History Files", elem_classes="secondary-btn", scale=1)
+                    attached_history_md = gr.Markdown(
+                        value="📎 **Attached History Files (0):** *Click `➕ Add Prior MRI / PDF / Report` above to attach past scans or reports.*",
+                        container=True
+                    )
                     history_files_input = gr.File(
-                        label="📁 Upload Patient Previous History Reports & Documents (PDF, TXT, DOCX, Images)",
-                        file_types=[".pdf", ".txt", ".docx", ".png", ".jpg", ".jpeg"],
-                        file_count="multiple"
+                        label="📁 Attached History File List",
+                        file_types=None,
+                        file_count="multiple",
+                        interactive=False
                     )
                 
                 # 3. Action Control Row
@@ -2984,6 +3880,19 @@ with gr.Blocks(title="SetConnect Diagnostic Workstation", theme=custom_theme) as
                     with gr.Row():
                         confidence_box = gr.Label(label="Confidence Score", scale=1)
                         s3_url_box = gr.Textbox(label="S3 Cloud Storage Presigned URL", interactive=False, scale=1)
+
+                # Hybrid Longitudinal Multi-MRI Comparison Card
+                with gr.Column(elem_classes="card-container"):
+                    longitudinal_status_md = gr.Markdown(
+                        value="*Upload prior MRI(s) under History or reuse an existing Patient ID to enable multi-MRI comparison over time.*",
+                        container=True
+                    )
+                    longitudinal_gallery = gr.Gallery(
+                        label="Chronological MRI Alignment & Progression Heatmap",
+                        columns=3,
+                        height=320,
+                        object_fit="contain"
+                    )
                             
             # SECTION 2.5: DICOM PARSING, INTENSITY-WEIGHTED CENTROID & 2.5D STACKING
             with gr.Column(visible=False) as dicom_section:
@@ -3236,10 +4145,62 @@ with gr.Blocks(title="SetConnect Diagnostic Workstation", theme=custom_theme) as
     patient_id_input.change(fn=update_review_context, inputs=[patient_name_input, patient_id_input, current_doc_id], outputs=[review_case_display])
     current_doc_id.change(fn=update_review_context, inputs=[patient_name_input, patient_id_input, current_doc_id], outputs=[review_case_display])
 
+    # Accumulate multi-file history uploads across separate clicks/folders
+    def _format_history_summary(file_paths):
+        if not file_paths:
+            return "📎 **Attached History Files (0):** *Click `➕ Add Prior MRI / PDF / Report` above to attach past scans or reports.*"
+        lines = [f"📎 **Attached History Files ({len(file_paths)}):**"]
+        for i, p in enumerate(file_paths, 1):
+            fname = os.path.basename(p)
+            size_kb = (os.path.getsize(p) / 1024.0) if os.path.exists(p) else 0.0
+            lines.append(f"{i}. `{fname}` *({size_kb:.1f} KB)*")
+        return "\n".join(lines)
+
+    def _accumulate_history_files(new_files, existing_files):
+        merged = []
+        seen_paths = set()
+        if isinstance(existing_files, (list, tuple)):
+            existing_iter = list(existing_files)
+        elif existing_files:
+            existing_iter = [existing_files]
+        else:
+            existing_iter = []
+
+        if isinstance(new_files, (list, tuple)):
+            new_iter = list(new_files)
+        elif new_files:
+            new_iter = [new_files]
+        else:
+            new_iter = []
+
+        for item in existing_iter + new_iter:
+            if item is None:
+                continue
+            path_str = item.name if hasattr(item, "name") else str(item)
+            if path_str and path_str not in seen_paths:
+                seen_paths.add(path_str)
+                merged.append(path_str)
+
+        return merged, merged, _format_history_summary(merged)
+
+    def _clear_history_files():
+        return None, [], _format_history_summary([])
+
+    add_history_btn.upload(
+        fn=_accumulate_history_files,
+        inputs=[add_history_btn, history_files_state],
+        outputs=[history_files_input, history_files_state, attached_history_md]
+    )
+    clear_history_btn.click(
+        fn=_clear_history_files,
+        inputs=[],
+        outputs=[history_files_input, history_files_state, attached_history_md]
+    )
+
     # Wire up Gradio triggers
     analyze_btn.click(
         fn=analyze_scan,
-        inputs=[input_image, patient_name_input, patient_id_input, patient_symptoms_input, history_files_input],
+        inputs=[input_image, patient_name_input, patient_id_input, patient_symptoms_input, history_files_state, modality_selector],
         outputs=[
             original_display, 
             processed_display, 
@@ -3249,7 +4210,9 @@ with gr.Blocks(title="SetConnect Diagnostic Workstation", theme=custom_theme) as
             confidence_box, 
             s3_url_box,
             current_doc_id,
-            rag_output
+            rag_output,
+            longitudinal_status_md,
+            longitudinal_gallery
         ]
     )
     
@@ -3257,11 +4220,14 @@ with gr.Blocks(title="SetConnect Diagnostic Workstation", theme=custom_theme) as
         fn=reset_workspace,
         inputs=[],
         outputs=[
+            modality_selector,
             input_image,
             patient_name_input,
             patient_id_input,
             patient_symptoms_input,
             history_files_input,
+            history_files_state,
+            attached_history_md,
             original_display, 
             processed_display, 
             rl_logs_box, 
@@ -3272,7 +4238,9 @@ with gr.Blocks(title="SetConnect Diagnostic Workstation", theme=custom_theme) as
             current_doc_id,
             doctor_feedback_input,
             feedback_status,
-            rag_output
+            rag_output,
+            longitudinal_status_md,
+            longitudinal_gallery
         ]
     )
 
